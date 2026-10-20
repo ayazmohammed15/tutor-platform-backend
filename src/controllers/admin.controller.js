@@ -257,37 +257,61 @@ const getSubjects = async (req, res) => {
   }
 };
 
+
 const createSubject = async (req, res) => {
   try {
-
     const { subject_name } = req.body;
 
-    const slug = subject_name
+    if (typeof subject_name !== "string" || !subject_name.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Subject name is required"
+      });
+    }
+
+    const normalizedName = subject_name.trim().replace(/\s+/g, " ");
+    const slug = normalizedName
       .toLowerCase()
-      .trim()
       .replace(/\s+/g, "-");
 
-    await pool.query(
-      `
-      INSERT INTO subjects
-      (subject_name, slug)
-      VALUES (?, ?)
-      `,
-      [subject_name, slug]
+    // Reject an existing subject instead of creating a duplicate.
+    const [existingSubjects] = await pool.query(
+      `SELECT id, subject_name
+       FROM subjects
+       WHERE LOWER(TRIM(subject_name)) = LOWER(?)
+          OR slug = ?
+       LIMIT 1`,
+      [normalizedName, slug]
     );
 
-    res.json({
-      success: true
+    if (existingSubjects.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: `"${existingSubjects[0].subject_name}" already exists. Select the existing subject and map it to the course.`
+      });
+    }
+
+    await pool.query(
+      `INSERT INTO subjects (subject_name, slug)
+       VALUES (?, ?)`,
+      [normalizedName, slug]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "Subject created successfully"
     });
 
   } catch (error) {
+    console.error("Error creating subject:", error);
 
-    res.status(500).json({
-      message: error.message
+    return res.status(500).json({
+      success: false,
+      message: "Failed to create subject"
     });
-
   }
 };
+
 
 const getCourseSubjects = async (req, res) => {
 
@@ -340,79 +364,126 @@ const getCourseSubjects = async (req, res) => {
   }
 };
 
-const saveCourseSubjects = async (req, res) => {
 
-  const connection = await pool.getConnection();
+const saveCourseSubjects = async (req, res) => {
+  let connection;
 
   try {
+    const { courseId, subjectIds } = req.body;
 
-    const {
-      courseId,
-      subjectIds
-    } = req.body;
+    const parsedCourseId = Number(courseId);
 
-    if (!courseId) {
+    if (!Number.isInteger(parsedCourseId) || parsedCourseId <= 0) {
       return res.status(400).json({
         success: false,
-        message: "courseId is required"
+        message: "A valid courseId is required",
       });
     }
 
     if (!Array.isArray(subjectIds)) {
       return res.status(400).json({
         success: false,
-        message: "subjectIds must be an array"
+        message: "subjectIds must be an array",
       });
     }
 
-    const uniqueSubjectIds = [...new Set(subjectIds.map(Number))]
-      .filter(subjectId => Number.isInteger(subjectId) && subjectId > 0);
+    // Reject invalid IDs instead of silently ignoring them.
+    const parsedSubjectIds = subjectIds.map(Number);
 
+    if (
+      parsedSubjectIds.some(
+        (id) => !Number.isInteger(id) || id <= 0
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "All subject IDs must be valid positive integers",
+      });
+    }
+
+    // Reject duplicate IDs in the submitted request.
+    if (new Set(parsedSubjectIds).size !== parsedSubjectIds.length) {
+      return res.status(409).json({
+        success: false,
+        message: "Duplicate subject IDs are not allowed",
+      });
+    }
+
+    connection = await pool.getConnection();
     await connection.beginTransaction();
 
-    await connection.query(
-      `
-      DELETE FROM course_subjects
-      WHERE course_id = ?
-      `,
-      [courseId]
+    const [courses] = await connection.query(
+      `SELECT id FROM courses WHERE id = ? AND is_active = 1`,
+      [parsedCourseId]
     );
 
-    for (const subjectId of uniqueSubjectIds) {
+    if (courses.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Active course not found",
+      });
+    }
 
-      await connection.query(
-        `
-        INSERT INTO course_subjects
-        (course_id, subject_id)
-        VALUES (?, ?)
-        `,
-        [courseId, subjectId]
+    if (parsedSubjectIds.length > 0) {
+      const placeholders = parsedSubjectIds.map(() => "?").join(",");
+
+      const [subjects] = await connection.query(
+        `SELECT id
+         FROM subjects
+         WHERE is_active = 1 AND id IN (${placeholders})`,
+        parsedSubjectIds
       );
 
+      if (subjects.length !== parsedSubjectIds.length) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "One or more subjects do not exist or are inactive",
+        });
+      }
+    }
+
+    // Keep existing behavior: replace this course's complete mapping list.
+    await connection.query(
+      `DELETE FROM course_subjects WHERE course_id = ?`,
+      [parsedCourseId]
+    );
+
+    for (const subjectId of parsedSubjectIds) {
+      await connection.query(
+        `INSERT INTO course_subjects (course_id, subject_id)
+         VALUES (?, ?)`,
+        [parsedCourseId, subjectId]
+      );
     }
 
     await connection.commit();
 
-    res.json({
+    return res.json({
       success: true,
-      courseId: Number(courseId),
-      subjectIds: uniqueSubjectIds
+      message: "Course subjects saved successfully",
+      courseId: parsedCourseId,
+      subjectIds: parsedSubjectIds,
     });
-
   } catch (error) {
+    if (connection) {
+      await connection.rollback();
+    }
 
-    await connection.rollback();
+    console.error("Error saving course subjects:", error);
 
-    res.status(500).json({
-      message: error.message
+    return res.status(500).json({
+      success: false,
+      message: "Failed to save course subjects",
     });
-
   } finally {
-
-    connection.release();
-
+    if (connection) {
+      connection.release();
+    }
   }
 };
+
 
 const getAdminBookings = async (req, res) => {
   try {
