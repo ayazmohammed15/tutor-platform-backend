@@ -1,4 +1,5 @@
 const { pool } = require('../config/database');
+const { fetchCoursesWithSubCourses } = require('../utils/courseHelper');
 
 /* ========================
    GET ALL MASTER SUBJECTS
@@ -21,35 +22,20 @@ exports.getAllSubjects = async (req, res) => {
 ======================== */
 exports.getCourses = async (req, res) => {
   try {
-
     const { type } = req.query;
 
-    let query = `
-      SELECT id, course_name, slug, course_type, is_active
-      FROM courses
-      WHERE is_active = 1
-    `;
-
-    const params = [];
-
-    if (type) {
-      query += ` AND course_type = ?`;
-      params.push(type);
-    }
-
-    query += ` ORDER BY id ASC`;
-
-    const [courses] = await pool.query(query, params);
+    const courses = await fetchCoursesWithSubCourses({
+      type,
+      orderDirection: 'ASC',
+      fields: 'id, course_name, slug, course_type, is_active, parent_id',
+    });
 
     res.json(courses);
-
   } catch (error) {
-
     res.status(500).json({
       success: false,
       message: error.message
     });
-
   }
 };
 
@@ -99,7 +85,7 @@ exports.getCoursesBySubject = async (req, res) => {
 
     const [courses] = await pool.query(
       `
-      SELECT c.id, c.course_name, c.slug
+      SELECT c.id, c.course_name, c.slug, c.course_type, c.parent_id
       FROM courses c
       JOIN course_subjects cs ON c.id = cs.course_id
       JOIN subjects s ON s.id = cs.subject_id
@@ -156,6 +142,72 @@ exports.getChapters = async (req, res) => {
 
     res.json(chapters);
   } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/* ========================
+   GET TOPICS (filtered by subjectId and classId / classIds)
+======================== */
+exports.getTopics = async (req, res) => {
+  try {
+    const { subjectId, classId, classIds } = req.query;
+
+    let query = `
+      SELECT
+        t.id,
+        t.topic_name,
+        t.slug,
+        t.class_id,
+        c.class_name,
+        t.subject_id
+      FROM topics t
+      JOIN classes c ON c.id = t.class_id
+      JOIN subjects s ON s.id = t.subject_id
+      WHERE t.is_active = 1
+        AND c.is_active = 1
+        AND s.is_active = 1
+    `;
+    const params = [];
+
+    if (subjectId) {
+      const parsedSubjectId = Number(subjectId);
+      if (!Number.isInteger(parsedSubjectId) || parsedSubjectId <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "subjectId must be a valid positive integer"
+        });
+      }
+      query += ` AND t.subject_id = ?`;
+      params.push(parsedSubjectId);
+    }
+
+    const rawClassFilter = classIds || classId;
+    if (rawClassFilter) {
+      const parsedClassIds = (Array.isArray(rawClassFilter)
+        ? rawClassFilter
+        : String(rawClassFilter).split(",")
+      )
+        .map((id) => Number(String(id).trim()))
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+      if (parsedClassIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "classId/classIds must contain valid positive integers"
+        });
+      }
+
+      query += ` AND t.class_id IN (?)`;
+      params.push(parsedClassIds);
+    }
+
+    query += ` ORDER BY c.class_order ASC, t.topic_name ASC`;
+
+    const [topics] = await pool.query(query, params);
+    res.json(topics);
+  } catch (error) {
+    console.error("Error fetching topics:", error);
     res.status(500).json({ success: false, message: error.message });
   }
 };

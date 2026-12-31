@@ -170,12 +170,16 @@ class TutorProfile {
               u.phone,
               s.subject_name,
               GROUP_CONCAT(DISTINCT c.class_name ORDER BY c.class_order) AS classes,
-              GROUP_CONCAT(DISTINCT c.id ORDER BY c.class_order) AS class_ids
+              GROUP_CONCAT(DISTINCT c.id ORDER BY c.class_order) AS class_ids,
+              GROUP_CONCAT(DISTINCT t.topic_name ORDER BY t.topic_name) AS topics,
+              GROUP_CONCAT(DISTINCT t.id ORDER BY t.id) AS topic_ids
        FROM tutor_profiles tp
        JOIN users u ON tp.user_id = u.id
        LEFT JOIN subjects s ON tp.subject_id = s.id
        LEFT JOIN tutor_classes tc ON tc.tutor_profile_id = tp.id
        LEFT JOIN classes c ON c.id = tc.class_id
+       LEFT JOIN tutor_topics tt ON tt.tutor_profile_id = tp.id
+       LEFT JOIN topics t ON t.id = tt.topic_id AND t.is_active = 1
        WHERE tp.user_id = ?
        GROUP BY tp.id`,
       [userId]
@@ -192,12 +196,16 @@ class TutorProfile {
               u.phone,
               s.subject_name,
               GROUP_CONCAT(DISTINCT c.class_name ORDER BY c.class_order) AS classes,
-              GROUP_CONCAT(DISTINCT c.id ORDER BY c.class_order) AS class_ids
+              GROUP_CONCAT(DISTINCT c.id ORDER BY c.class_order) AS class_ids,
+              GROUP_CONCAT(DISTINCT t.topic_name ORDER BY t.topic_name) AS topics,
+              GROUP_CONCAT(DISTINCT t.id ORDER BY t.id) AS topic_ids
        FROM tutor_profiles tp
        JOIN users u ON tp.user_id = u.id
        LEFT JOIN subjects s ON tp.subject_id = s.id
        LEFT JOIN tutor_classes tc ON tc.tutor_profile_id = tp.id
        LEFT JOIN classes c ON c.id = tc.class_id
+       LEFT JOIN tutor_topics tt ON tt.tutor_profile_id = tp.id
+       LEFT JOIN topics t ON t.id = tt.topic_id AND t.is_active = 1
        WHERE tp.id = ?
        GROUP BY tp.id`,
       [id]
@@ -291,6 +299,7 @@ class TutorProfile {
     const classIds = Array.isArray(filters.class_ids) ? filters.class_ids.filter(Boolean) : [];
     const courseIds = Array.isArray(filters.course_ids) ? filters.course_ids.filter(Boolean) : [];
     const subjectIds = Array.isArray(filters.subject_ids) ? filters.subject_ids.filter(Boolean) : [];
+    const topicIds = Array.isArray(filters.topic_ids) ? filters.topic_ids.filter(Boolean) : [];
     const search = filters.search?.trim() || null;
     const qualification = filters.qualification?.trim() || null;
     const minExperience = filters.min_experience ? Number(filters.min_experience) : null;
@@ -321,6 +330,32 @@ class TutorProfile {
     if (subjectIds.length > 0) {
       conditions.push(`tp.subject_id IN (?)`);
       values.push(subjectIds);
+    }
+
+    // Topic filter — tutor explicitly selected the topic OR chose Full Subject for that topic's subject + class
+    if (topicIds.length > 0) {
+      conditions.push(
+        `(
+          EXISTS (
+            SELECT 1
+            FROM tutor_topics tt
+            WHERE tt.tutor_profile_id = tp.id
+              AND tt.topic_id IN (?)
+          )
+          OR (
+            tp.teaches_all_topics = 1
+            AND EXISTS (
+              SELECT 1
+              FROM topics t
+              JOIN tutor_classes tc_t ON tc_t.tutor_profile_id = tp.id AND tc_t.class_id = t.class_id
+              WHERE t.id IN (?)
+                AND t.is_active = 1
+                AND tp.subject_id = t.subject_id
+            )
+          )
+        )`
+      );
+      values.push(topicIds, topicIds);
     }
 
     // Search — name OR email (case-insensitive LIKE)

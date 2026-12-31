@@ -311,7 +311,7 @@ const rejectTutor = async (req, res, next) => {
 
 const searchTutors = async (req, res, next) => {
   try {
-    const { course_id, class_id, subject_id, search, qualification, min_experience } = req.query;
+    const { course_id, class_id, subject_id, topic_id, search, qualification, min_experience } = req.query;
 
     const parseList = (val) => {
       if (!val) return [];
@@ -323,6 +323,7 @@ const searchTutors = async (req, res, next) => {
       course_ids: parseList(course_id),
       class_ids: parseList(class_id),
       subject_ids: parseList(subject_id),
+      topic_ids: parseList(topic_id),
       search: search?.trim() || null,
       qualification: qualification?.trim() || null,
       min_experience: min_experience ? Number(min_experience) : null,

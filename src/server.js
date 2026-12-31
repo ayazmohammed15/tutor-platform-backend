@@ -15,6 +15,7 @@ const sessionRoutes = require('./routes/sessionRoutes');
 const adminRoutes = require('./routes/admin.routes');
 const boardRoutes = require('./routes/boardRoutes');
 const paymentRoutes = require('./routes/paymentRoutes');
+const contactRoutes = require('./routes/contactRoutes');
 const googleAuthRoutes = require('./routes/googleAuth');
 
 
@@ -60,6 +61,7 @@ app.use('/api/tutors', tutorRoutes);
 app.use('/api/availability', availabilityRoutes);
 app.use('/api/sessions', sessionRoutes);
 app.use('/api/payments', paymentRoutes);
+app.use('/api/contact', contactRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api', boardRoutes);
 app.use("/api/auth", googleAuthRoutes);

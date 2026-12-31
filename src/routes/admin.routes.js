@@ -89,6 +89,20 @@ router.post(
 );
 
 router.get(
+  "/topics",
+  authenticate,
+  authorize("admin"),
+  adminController.getTopics
+);
+
+router.post(
+  "/topics",
+  authenticate,
+  authorize("admin"),
+  adminController.createTopic
+);
+
+router.get(
   "/bookings",
   authenticate,
   authorize("admin"),

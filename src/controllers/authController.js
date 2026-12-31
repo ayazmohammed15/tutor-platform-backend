@@ -307,8 +307,50 @@ const completeRegistration = async (req, res) => {
       expectedFee,
       about,
       demoLink,
-      subjectId       // Single ID (Tutor expertise)
+      subjectId,      // Single ID (Tutor expertise)
+      teachesAllTopics,
+      teaches_all_topics,
+      topicIds,
+      topic_ids
     } = req.body;
+
+    const parseIdList = (raw) => {
+      if (raw === undefined || raw === null || raw === "") return [];
+      let arr = raw;
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!trimmed) return [];
+        arr = trimmed.startsWith("[") ? JSON.parse(trimmed) : trimmed.split(",");
+      }
+      if (!Array.isArray(arr)) return [];
+      return [...new Set(arr.map((v) => Number(String(v).trim())).filter((n) => Number.isInteger(n) && n > 0))];
+    };
+
+    const rawTeachesAll = teachesAllTopics !== undefined ? teachesAllTopics : teaches_all_topics;
+    const isFullSubject =
+      rawTeachesAll === undefined || rawTeachesAll === null || rawTeachesAll === ""
+        ? true
+        : rawTeachesAll === true ||
+          rawTeachesAll === 1 ||
+          String(rawTeachesAll).trim().toLowerCase() === "true" ||
+          String(rawTeachesAll).trim() === "1";
+
+    let parsedTopicIds = [];
+    if (!isFullSubject) {
+      try {
+        parsedTopicIds = parseIdList(topicIds !== undefined ? topicIds : topic_ids);
+      } catch {
+        await connection.rollback();
+        return res.status(400).json({ success: false, message: "Invalid topicIds format" });
+      }
+      if (parsedTopicIds.length === 0) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "Please select at least one topic or choose Full Subject"
+        });
+      }
+    }
 
     // 1️⃣ Validation Logic
     if (!token) return res.status(400).json({ success: false, message: "Token required" });
@@ -322,6 +364,49 @@ const completeRegistration = async (req, res) => {
 
     const [existingUser] = await connection.query("SELECT id FROM users WHERE email = ?", [invite.email]);
     if (existingUser.length > 0) return res.status(400).json({ success: false, message: "User already registered" });
+
+    // Parse courseIds & classIds safely
+    let courseArray = [];
+    try {
+      courseArray = parseIdList(courseIds);
+    } catch {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: "Invalid courseIds format" });
+    }
+
+    let classArray = [];
+    try {
+      classArray = parseIdList(classIds);
+    } catch {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: "Invalid classIds format" });
+    }
+
+    // Validate topicIds against active topics, subjectId, and classIds when not Full Subject
+    if (!isFullSubject && parsedTopicIds.length > 0) {
+      let topicValidationSql = `
+        SELECT id
+        FROM topics
+        WHERE is_active = 1
+          AND id IN (?)
+          AND subject_id = ?
+      `;
+      const topicParams = [parsedTopicIds, Number(subjectId)];
+
+      if (classArray.length > 0) {
+        topicValidationSql += ` AND class_id IN (?)`;
+        topicParams.push(classArray);
+      }
+
+      const [validTopics] = await connection.query(topicValidationSql, topicParams);
+      if (validTopics.length !== parsedTopicIds.length) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "One or more selected topics are invalid for the chosen subject and classes"
+        });
+      }
+    }
 
     // 2️⃣ Insert into users table
     // 🔥 FIX: Added a temporary password because your schema strictly requires it (NOT NULL)
@@ -337,34 +422,33 @@ const completeRegistration = async (req, res) => {
     const education = `${qualification} - ${university} (${graduationYear})`;
 
     // 3️⃣ Insert into tutor_profiles 
-    // 🔥 CHANGED: Added subject_id directly into this insert query based on your schema update
+    // 🔥 CHANGED: Added subject_id and teaches_all_topics directly into this insert query
     const [profileResult] = await connection.query(
       `INSERT INTO tutor_profiles
-      (user_id, bio, education, experience_years, hourly_rate, teaching_mode, demo_link, profile_image, resume, approval_status, is_approved, subject_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
-      [userId, about, education, experienceYears || 0, expectedFee || null, teachingMode || null, demoLink || null, profileImage, resumeFile, subjectId]
+      (user_id, bio, education, experience_years, hourly_rate, teaching_mode, demo_link, profile_image, resume, approval_status, is_approved, subject_id, teaches_all_topics)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+      [userId, about, education, experienceYears || 0, expectedFee || null, teachingMode || null, demoLink || null, profileImage, resumeFile, subjectId, isFullSubject ? 1 : 0]
     );
     const tutorProfileId = profileResult.insertId;
 
     // 🔥 REMOVED: The step 4 that inserted into tutor_subjects is gone, as it is now handled in step 3.
 
     // 4️⃣ Insert MULTIPLE Courses (tutor_courses) - Junction Table
-    if (courseIds) {
-      const courseArray = typeof courseIds === "string" ? JSON.parse(courseIds) : courseIds;
-      if (courseArray.length > 0) {
-        // Create an array of arrays for bulk insert: [[profileId, courseId1], [profileId, courseId2]]
-        const courseValues = courseArray.map(cId => [tutorProfileId, cId]);
-        await connection.query("INSERT INTO tutor_courses (tutor_profile_id, course_id) VALUES ?", [courseValues]);
-      }
+    if (courseArray.length > 0) {
+      const courseValues = courseArray.map(cId => [tutorProfileId, cId]);
+      await connection.query("INSERT INTO tutor_courses (tutor_profile_id, course_id) VALUES ?", [courseValues]);
     }
 
     // 5️⃣ Insert MULTIPLE Classes (tutor_classes) - Junction Table
-    if (classIds) {
-      const classArray = typeof classIds === "string" ? JSON.parse(classIds) : classIds;
-      if (classArray.length > 0) {
-        const classValues = classArray.map(clId => [tutorProfileId, clId]);
-        await connection.query("INSERT INTO tutor_classes (tutor_profile_id, class_id) VALUES ?", [classValues]);
-      }
+    if (classArray.length > 0) {
+      const classValues = classArray.map(clId => [tutorProfileId, clId]);
+      await connection.query("INSERT INTO tutor_classes (tutor_profile_id, class_id) VALUES ?", [classValues]);
+    }
+
+    // 6️⃣ Insert MULTIPLE Topics (tutor_topics) when specific topics were chosen
+    if (!isFullSubject && parsedTopicIds.length > 0) {
+      const topicValues = parsedTopicIds.map(tId => [tutorProfileId, tId]);
+      await connection.query("INSERT INTO tutor_topics (tutor_profile_id, topic_id) VALUES ?", [topicValues]);
     }
 
     // 6️⃣ Update Invite Status

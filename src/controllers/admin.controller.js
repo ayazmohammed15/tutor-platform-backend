@@ -1,6 +1,57 @@
 const crypto = require("crypto");
 const { pool } = require('../config/database');
 const { sendEmail } = require("../services/emailService");
+const { fetchCoursesWithSubCourses } = require("../utils/courseHelper");
+
+const VALID_COURSE_TYPES = new Set(["general", "entrance"]);
+
+const buildSlug = (name) =>
+  name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const buildCourseSlug = buildSlug;
+
+/**
+ * Validate and resolve an optional parent_id against active courses.
+ * Returns { value: number|null } on success, or { errorStatus, errorMessage } on failure.
+ */
+const resolveParentId = async (rawParentId, selfId = null) => {
+  if (rawParentId === undefined || rawParentId === null || rawParentId === "") {
+    return { value: null, parentCourse: null };
+  }
+
+  const parsed = Number(rawParentId);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return {
+      errorStatus: 400,
+      errorMessage: "parent_id must be a valid positive integer"
+    };
+  }
+
+  if (selfId !== null && parsed === selfId) {
+    return {
+      errorStatus: 400,
+      errorMessage: "A course cannot be its own parent"
+    };
+  }
+
+  const [parents] = await pool.query(
+    `SELECT id, course_type FROM courses WHERE id = ? AND is_active = 1`,
+    [parsed]
+  );
+
+  if (parents.length === 0) {
+    return {
+      errorStatus: 400,
+      errorMessage: "Parent course not found"
+    };
+  }
+
+  return { value: parsed, parentCourse: parents[0] };
+};
 
 const sendTutorInvite = async (req, res) => {
   try {
@@ -124,33 +175,16 @@ const getStudents = async (req, res) => {
 
 const getCourses = async (req, res) => {
   try {
-
     const { type } = req.query;
 
-    console.log("REQ QUERY:", req.query);
-    console.log("TYPE:", type);
-
-    let query = `
-      SELECT *
-      FROM courses
-      WHERE is_active = 1
-    `;
-
-    const params = [];
-
-    if (type) {
-      query += ` AND course_type = ?`;
-      params.push(type);
-    }
-
-    query += ` ORDER BY id DESC`;
-
-    const [courses] = await pool.query(query, params);
+    const courses = await fetchCoursesWithSubCourses({
+      type,
+      orderDirection: "DESC",
+      fields: "*"
+    });
 
     res.json(courses);
-
   } catch (error) {
-
     console.error(error);
 
     res.status(500).json({
@@ -161,30 +195,70 @@ const getCourses = async (req, res) => {
 
 const createCourse = async (req, res) => {
   try {
+    const { course_name, course_type, parent_id } = req.body;
 
-    const { course_name, course_type } = req.body;
+    const trimmedName = typeof course_name === "string" ? course_name.trim() : "";
+    if (!trimmedName) {
+      return res.status(400).json({
+        success: false,
+        message: "course_name is required"
+      });
+    }
 
-    const slug = course_name
-      .toLowerCase()
-      .trim()
-      .replace(/\s+/g, "-");
+    const parentResolution = await resolveParentId(parent_id);
+    if (parentResolution.errorStatus) {
+      return res.status(parentResolution.errorStatus).json({
+        success: false,
+        message: parentResolution.errorMessage
+      });
+    }
 
-    await pool.query(
+    const resolvedCourseType =
+      course_type !== undefined && course_type !== null && course_type !== ""
+        ? String(course_type).trim()
+        : parentResolution.parentCourse?.course_type || "general";
+
+    if (!VALID_COURSE_TYPES.has(resolvedCourseType)) {
+      return res.status(400).json({
+        success: false,
+        message: "course_type must be 'general' or 'entrance'"
+      });
+    }
+
+    const slug = buildCourseSlug(trimmedName);
+    if (!slug) {
+      return res.status(400).json({
+        success: false,
+        message: "course_name must contain alphanumeric characters"
+      });
+    }
+
+    const [duplicates] = await pool.query(
+      `SELECT id FROM courses WHERE slug = ? OR LOWER(course_name) = LOWER(?)`,
+      [slug, trimmedName]
+    );
+    if (duplicates.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "A course with this name or slug already exists"
+      });
+    }
+
+    const [result] = await pool.query(
       `
       INSERT INTO courses
-      (course_name, slug, course_type)
-      VALUES (?, ?, ?)
+      (course_name, slug, course_type, parent_id)
+      VALUES (?, ?, ?, ?)
       `,
-      [course_name, slug, course_type]
+      [trimmedName, slug, resolvedCourseType, parentResolution.value]
     );
 
     res.status(201).json({
       success: true,
-      message: "Course created successfully"
+      message: "Course created successfully",
+      id: result.insertId
     });
-
   } catch (error) {
-
     console.error(error);
 
     res.status(500).json({
@@ -194,40 +268,95 @@ const createCourse = async (req, res) => {
 };
 
 const updateCourse = async (req, res) => {
-
   try {
+    const parsedId = Number(req.params.id);
+    if (!Number.isInteger(parsedId) || parsedId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid course id is required"
+      });
+    }
 
-    const { id } = req.params;
+    const [existingRows] = await pool.query(
+      `SELECT id, course_name, course_type, parent_id FROM courses WHERE id = ?`,
+      [parsedId]
+    );
+    if (existingRows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Course not found"
+      });
+    }
+    const existing = existingRows[0];
 
-    const {
-      course_name,
-      course_type
+    const { course_name, course_type, parent_id } = req.body;
 
-    } = req.body;
+    const trimmedName = typeof course_name === "string" ? course_name.trim() : "";
+    if (!trimmedName) {
+      return res.status(400).json({
+        success: false,
+        message: "course_name is required"
+      });
+    }
 
-    const slug = course_name
-      .toLowerCase()
-      .trim()
-      .replace(/\s+/g, "-");
+    // Preserve existing parent_id if omitted from payload; allow explicit null/"" to clear.
+    const nextParentRaw = parent_id === undefined ? existing.parent_id : parent_id;
+    const parentResolution = await resolveParentId(nextParentRaw, parsedId);
+    if (parentResolution.errorStatus) {
+      return res.status(parentResolution.errorStatus).json({
+        success: false,
+        message: parentResolution.errorMessage
+      });
+    }
+
+    const resolvedCourseType =
+      course_type !== undefined && course_type !== null && course_type !== ""
+        ? String(course_type).trim()
+        : existing.course_type;
+
+    if (!VALID_COURSE_TYPES.has(resolvedCourseType)) {
+      return res.status(400).json({
+        success: false,
+        message: "course_type must be 'general' or 'entrance'"
+      });
+    }
+
+    const slug = buildCourseSlug(trimmedName);
+    if (!slug) {
+      return res.status(400).json({
+        success: false,
+        message: "course_name must contain alphanumeric characters"
+      });
+    }
+
+    const [duplicates] = await pool.query(
+      `SELECT id FROM courses WHERE (slug = ? OR LOWER(course_name) = LOWER(?)) AND id != ?`,
+      [slug, trimmedName, parsedId]
+    );
+    if (duplicates.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: "A course with this name or slug already exists"
+      });
+    }
 
     await pool.query(
       `
       UPDATE courses
-      SET course_name=?,
-          slug=?,
-          course_type=?
-      WHERE id=?
+      SET course_name = ?,
+          slug = ?,
+          course_type = ?,
+          parent_id = ?
+      WHERE id = ?
       `,
-      [course_name, slug, course_type, id]
+      [trimmedName, slug, resolvedCourseType, parentResolution.value, parsedId]
     );
 
     res.json({
       success: true,
       message: "Course updated successfully"
     });
-
   } catch (error) {
-
     console.error(error);
 
     res.status(500).json({
@@ -341,6 +470,7 @@ const getCourseSubjects = async (req, res) => {
         c.course_name,
         c.slug AS course_slug,
         c.course_type,
+        c.parent_id,
         cs.subject_id,
         s.subject_name,
         s.slug AS subject_slug
@@ -583,6 +713,171 @@ const getAdminPayments = async (req, res) => {
   }
 };
 
+const getTopics = async (req, res) => {
+  try {
+    const { subjectId, classId, classIds } = req.query;
+
+    let query = `
+      SELECT
+        t.id,
+        t.class_id,
+        c.class_name,
+        t.subject_id,
+        s.subject_name,
+        t.topic_name,
+        t.slug,
+        t.is_active,
+        t.created_at
+      FROM topics t
+      JOIN classes c ON c.id = t.class_id
+      JOIN subjects s ON s.id = t.subject_id
+      WHERE t.is_active = 1
+        AND c.is_active = 1
+        AND s.is_active = 1
+    `;
+    const params = [];
+
+    if (subjectId) {
+      const parsedSubjectId = Number(subjectId);
+      if (!Number.isInteger(parsedSubjectId) || parsedSubjectId <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "subjectId must be a valid positive integer"
+        });
+      }
+      query += ` AND t.subject_id = ?`;
+      params.push(parsedSubjectId);
+    }
+
+    const rawClassFilter = classIds || classId;
+    if (rawClassFilter) {
+      const parsedClassIds = (Array.isArray(rawClassFilter)
+        ? rawClassFilter
+        : String(rawClassFilter).split(",")
+      )
+        .map((id) => Number(String(id).trim()))
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+      if (parsedClassIds.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "classId/classIds must contain valid positive integers"
+        });
+      }
+
+      query += ` AND t.class_id IN (?)`;
+      params.push(parsedClassIds);
+    }
+
+    query += ` ORDER BY c.class_order ASC, s.subject_name ASC, t.topic_name ASC`;
+
+    const [topics] = await pool.query(query, params);
+    res.json(topics);
+  } catch (error) {
+    console.error("Error fetching admin topics:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch topics"
+    });
+  }
+};
+
+const createTopic = async (req, res) => {
+  try {
+    const { class_id, subject_id, topic_name } = req.body;
+
+    const parsedClassId = Number(class_id);
+    if (!Number.isInteger(parsedClassId) || parsedClassId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid class_id is required"
+      });
+    }
+
+    const parsedSubjectId = Number(subject_id);
+    if (!Number.isInteger(parsedSubjectId) || parsedSubjectId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid subject_id is required"
+      });
+    }
+
+    const trimmedName =
+      typeof topic_name === "string" ? topic_name.trim().replace(/\s+/g, " ") : "";
+    if (!trimmedName) {
+      return res.status(400).json({
+        success: false,
+        message: "topic_name is required"
+      });
+    }
+
+    const slug = buildSlug(trimmedName);
+    if (!slug) {
+      return res.status(400).json({
+        success: false,
+        message: "topic_name must contain alphanumeric characters"
+      });
+    }
+
+    const [classes] = await pool.query(
+      `SELECT id FROM classes WHERE id = ? AND is_active = 1`,
+      [parsedClassId]
+    );
+    if (classes.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Active class not found"
+      });
+    }
+
+    const [subjects] = await pool.query(
+      `SELECT id FROM subjects WHERE id = ? AND is_active = 1`,
+      [parsedSubjectId]
+    );
+    if (subjects.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Active subject not found"
+      });
+    }
+
+    const [duplicates] = await pool.query(
+      `SELECT id, topic_name
+       FROM topics
+       WHERE class_id = ?
+         AND subject_id = ?
+         AND (slug = ? OR LOWER(TRIM(topic_name)) = LOWER(?))
+       LIMIT 1`,
+      [parsedClassId, parsedSubjectId, slug, trimmedName]
+    );
+
+    if (duplicates.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: `Topic "${duplicates[0].topic_name}" already exists for this class and subject`
+      });
+    }
+
+    const [result] = await pool.query(
+      `INSERT INTO topics (class_id, subject_id, topic_name, slug)
+       VALUES (?, ?, ?, ?)`,
+      [parsedClassId, parsedSubjectId, trimmedName, slug]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Topic created successfully",
+      id: result.insertId
+    });
+  } catch (error) {
+    console.error("Error creating topic:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to create topic"
+    });
+  }
+};
+
 module.exports = {
   getStudents,
   sendTutorInvite,
@@ -593,6 +888,8 @@ module.exports = {
   createSubject,
   getCourseSubjects,
   saveCourseSubjects,
+  getTopics,
+  createTopic,
   getAdminBookings,
   getAdminPayments
 };

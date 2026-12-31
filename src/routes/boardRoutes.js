@@ -20,5 +20,6 @@ router.get("/courses-by-subject", masterController.getCoursesBySubject);
 
 // 3. Educational Content
 router.get('/chapters', masterController.getChapters);
+router.get('/topics', masterController.getTopics);
 
 module.exports = router;
